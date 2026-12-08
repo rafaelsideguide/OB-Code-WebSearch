@@ -8,8 +8,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .firecrawl_mcp import urls_in
 from .search import (
+    DEFAULT_MAX_FETCH_CHARS,
     QUERY_PARAMETER,
+    SEARCH_PREVIEW_BUDGET_CHARS,
     UNSCORED_FAILURES,
     VENDOR_FAULTS,
     SearchBackend,
@@ -129,10 +132,17 @@ def run_agent(
         {"role": "user", "content": question},
     ]
     tools = []
-    if allow_search:
-        tools.append(_search_tool(backend))
-    if allow_fetch:
-        tools.append(WEB_FETCH_TOOL)
+    # An MCP lane (a backend with `mcp_tools`) gives the model the vendor's own tools under their own names in place of
+    # web_search and web_fetch; `tool_kind` says what each call is charged as (search, fetch or catalogue).
+    mcp_tools = getattr(backend, "mcp_tools", None)
+    if mcp_tools:
+        tools += mcp_tools(allow_fetch)
+    else:
+        if allow_search:
+            tools.append(_search_tool(backend))
+        if allow_fetch:
+            tools.append(WEB_FETCH_TOOL)
+    mcp_names = {tool["name"] for tool in tools} if mcp_tools else set()
     # Every lane: each search call takes a turn, including separate calls in one model response, so empty or failed
     # searches, which do not use one of the max_searches, are still capped by max_turns. When the turns run out with the
     # model still calling tools, it gets one more turn with tools off to give its answer.
@@ -187,7 +197,8 @@ def run_agent(
         search_calls_this_response = 0
         for call in calls:
             name = _call_name(call)
-            if name == "web_search":
+            kind = backend.tool_kind(name) if name in mcp_names else None
+            if name == "web_search" or kind == "search":
                 if not allow_search:
                     conversation.append(_tool_output(call, {"error": "web_search is not available"}))
                     continue
@@ -198,6 +209,10 @@ def run_agent(
                     turn += 1
                     extra_search_turns += 1
                 search_calls_this_response += 1
+                if kind:
+                    _run_mcp(call, run=run, conversation=conversation, backend=backend, kind=kind,
+                             max_searches=max_searches, max_fetches=max_fetches)
+                    continue
                 _run_search(
                     call,
                     run=run,
@@ -208,6 +223,9 @@ def run_agent(
                     search_fn=search_fn,
                     client_model=model,
                 )
+            elif kind in ("fetch", "catalogue"):
+                _run_mcp(call, run=run, conversation=conversation, backend=backend, kind=kind,
+                         max_searches=max_searches, max_fetches=max_fetches)
             elif name == "web_fetch":
                 if not allow_fetch:
                     conversation.append(_tool_output(call, {"error": "web_fetch is not available; search again"}))
@@ -408,6 +426,68 @@ def _run_fetch(
         if hop.failure_class in UNSCORED_FAILURES - VENDOR_FAULTS:
             run.error = error
     conversation.append(_tool_output(call, fetch_result))
+
+
+def _run_mcp(
+    call: Any,
+    *,
+    run: AgentRun,
+    conversation: list[dict[str, Any]],
+    backend: Any,
+    kind: str,
+    max_searches: int,
+    max_fetches: int,
+) -> None:
+    """One call of an MCP lane's tool, charged by its kind under the lane's own rules: a data call (`search`) is one of
+    the max_searches, a page (`fetch`) one of the max_fetches, and catalogue browsing (`catalogue`, free) nothing,
+    capped at max_searches calls so a loop cannot run away. The reply goes to the model cut to the search preview
+    budget, or the fetched page cap for a scrape. A tool-level error (isError, HTTP 200) is the vendor's content error, shown to the
+    model; an HTTP failure follows the search and fetch failure rules."""
+    name, args = _call_name(call), _call_args(call)
+    left = max_searches - sum(done.n_queries for done in run.searches if done.n_hits > 0)
+    # A catalogue call carries no query (n_queries 0), which is also how its cap counts them.
+    exhausted = {"search": left <= 0, "fetch": len(run.fetches) >= max_fetches,
+                 "catalogue": sum(1 for done in run.searches if done.n_queries == 0) >= max_searches}
+    if exhausted[kind]:
+        conversation.append(_tool_output(call, {"tool": name, "error": f"{kind} budget exhausted; answer now"}))
+        return
+    url = str(args.get("url") or "").strip()
+    if kind == "fetch" and not url.startswith(("http://", "https://")):
+        conversation.append(_tool_output(call, {"tool": name, "error": "url must be http(s)"}))
+        return
+    started = time.perf_counter()
+    before = getattr(backend, "last_meta", None)
+    try:
+        reply = backend.call_tool(name, args)
+        meta = _vendor_meta(backend)
+        text, error = ("", reply.error) if reply.is_error else (reply.text, None)
+    except Exception as exc:  # noqa: BLE001
+        text, error = "", f"{type(exc).__name__}: {exc}"
+        meta = _failed_call_meta(backend, before)
+        reply = None
+    failure_class = classify_failure(meta, error)
+    timing = {"latency_ms": _latency_ms(meta, started), "http_status": meta.get("http_status"),
+              "failure_class": failure_class, "request_attempted": bool(meta.get("request"))}
+    if kind == "fetch":
+        run.fetches.append(FetchCall(url=url, error=error, **timing))
+        if failure_class in UNSCORED_FAILURES - VENDOR_FAULTS:
+            run.error = error
+        result: dict[str, Any] = {"tool": name, "result": text[:DEFAULT_MAX_FETCH_CHARS]}
+    else:
+        urls, data = urls_in(text), kind == "search"
+        hop = SearchCall(query=json.dumps(args, ensure_ascii=False), error=error, hit_urls=urls, n_queries=int(data),
+                         n_hits=(len(urls) or 1) if text and data else 0, notices=[], **timing)
+        run.searches.append(hop)
+        if failure_class in UNSCORED_FAILURES:
+            run.error = error
+        result = {"tool": name, "budget": _budget_text(1, hop.n_hits > 0, left, ""),
+                  "result": text[:SEARCH_PREVIEW_BUDGET_CHARS]}
+    if error:
+        vendor_text = str(meta.get("error_body") or "")[:500]
+        shown = error if reply else f"{name} failed ({failure_class}, HTTP {timing['http_status']})" + (
+            f": {vendor_text}" if vendor_text else "")
+        result = {"tool": name, "error": shown}
+    conversation.append(_tool_output(call, result))
 
 
 def _function_calls(response: Any) -> list[Any]:

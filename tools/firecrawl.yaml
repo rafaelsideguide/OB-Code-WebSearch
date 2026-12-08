@@ -10,6 +10,18 @@ setups:
       fetch_source: https://docs.firecrawl.dev/billing (Scrape, 1 credit / page) at https://www.firecrawl.dev/pricing (1,000 extra credits per $5)
       fetch_date: 2026-11-23
       answer_usd: {expected: 0.0496, max: 0.075, source: "17 Nov val run, 322 answers per mode, search_only 4.72 billed searches, search_and_fetch 3.96 searches + 2.51 fetches", date: 2026-11-23}
+  firecrawl_mcp:
+    mode: [search_only, search_and_fetch]
+    note: "The agent gets Firecrawl's hosted MCP tools (web search, page scrape, Alexandria library search and read) under their own names and chooses which to call. Alexandria returns typed, sourced provider records instead of raw page text. The harness charges each data call (firecrawl_search, alexandria_library_read) as one search and each firecrawl_scrape as one fetch; alexandria_library_search (catalogue browsing, no data) is free but capped at max_searches calls per answer. Alexandria reads are billed per provider (1 to 15 credits) and are not priced per call by the harness yet."
+    mcp_tools: [firecrawl_search, firecrawl_scrape, alexandria_library_search, alexandria_library_read]
+    pricing:
+      list_usd: 0.01
+      basis: list
+      bills_empty: false
+      fetch_usd: 0.005
+      fetch_source: https://docs.firecrawl.dev/billing (Scrape, 1 credit / page) at https://www.firecrawl.dev/pricing (1,000 extra credits per $5)
+      fetch_date: 2026-11-23
+      answer_usd: {expected: 0.06, max: 0.15, source: "estimate: 5 searches at 2 credits plus Alexandria reads at 1 to 15 credits", date: 2026-12-08}
   firecrawl_domains:
     excluded: "not in the version 2 validation runs of 17 and 20 Nov 2026; version 2 runs those setups only (STATUS.md), decided by the OpenBenchmarks team on 24 Nov 2026"
     mode: search_only
