@@ -1066,6 +1066,9 @@ class FirecrawlMcpBackend:
     def mcp_tools(self, allow_fetch: bool) -> list[dict[str, Any]]:
         return self.client.tool_specs(allow_fetch=allow_fetch)
 
+    def mcp_instructions(self) -> str:
+        return self.client.system_instructions()
+
     def tool_kind(self, name: str) -> str:
         """What a call of this tool is charged as: a `fetch`, free `catalogue` browsing, or a `search`."""
         return "fetch" if self.client.is_fetch(name) else "catalogue" if self.client.is_free(name) else "search"

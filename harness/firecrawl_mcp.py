@@ -46,6 +46,9 @@ class FirecrawlMcp:
     tools: tuple[str, ...] = DEFAULT_TOOLS
     timeout: float = 120.0
     session_id: str | None = None
+    # The server's own guidance for the model, from the initialize reply. The MCP spec says a client may add it to
+    # its system prompt; it is what tells the agent when to look for a data provider before scraping.
+    instructions: str = ""
     _specs: list[dict[str, Any]] = field(default_factory=list)
     _next_id: int = 0
 
@@ -106,6 +109,7 @@ class FirecrawlMcp:
         })
         if "result" not in reply:
             raise RuntimeError(f"MCP initialize failed (HTTP {status}): {reply.get('error')}")
+        self.instructions = str(reply["result"].get("instructions") or "")
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         status, reply = self._rpc("tools/list")
         if "result" not in reply:
@@ -132,6 +136,12 @@ class FirecrawlMcp:
             out.append({"type": "function", "name": spec["name"], "description": description,
                         "parameters": parameters, "strict": False})
         return out
+
+    def system_instructions(self) -> str:
+        """The server's instructions for the model, added after the harness's own system prompt, as an MCP client
+        would. FIRECRAWL_MCP_INSTRUCTIONS=0 leaves them out (an ablation knob, not a setup)."""
+        self.connect()
+        return "" if os.environ.get("FIRECRAWL_MCP_INSTRUCTIONS") == "0" else self.instructions
 
     def is_free(self, name: str) -> bool:
         return name in FREE_TOOLS

@@ -26,6 +26,9 @@ class FakeMcp:
         return [{"type": "function", "name": n, "description": n, "parameters": {"type": "object"}, "strict": False}
                 for n in names]
 
+    def system_instructions(self):
+        return "Find a task's data source first."
+
     def is_free(self, name):
         return name == "alexandria_library_search"
 

@@ -137,6 +137,9 @@ def run_agent(
     mcp_tools = getattr(backend, "mcp_tools", None)
     if mcp_tools:
         tools += mcp_tools(allow_fetch)
+        # The server's own instructions follow the lane's system prompt, as an MCP client adds them.
+        if backend.mcp_instructions():
+            conversation.insert(1, {"role": "system", "content": backend.mcp_instructions()})
     else:
         if allow_search:
             tools.append(_search_tool(backend))
