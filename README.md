@@ -21,6 +21,8 @@ The version 2 private run uses the 8 setups in [`STATUS.md`](STATUS.md): `firecr
 
 [`tools/`](tools/README.md) configures 13 search tools, the six above plus `brave`, `exa`, `linkup`, `perplexity`, `serp`, `tako` and `tavily`, which version 2 does not run.
 
+`firecrawl_mcp` ([`tools/firecrawl.yaml`](tools/firecrawl.yaml)) is a second Firecrawl setup: the agent gets Firecrawl's hosted MCP tools (web search, page scrape, Alexandria library search and read) under their own names and picks which to call; the harness charges each data call as one search, each scrape as one fetch, and catalogue browsing nothing (capped at the search budget).
+
 ## Dataset
 
 - **Public split:** 30 enterprise API tickets are committed in [`data/questions.jsonl`](data/questions.jsonl). The Hugging Face dataset [`openbenchmarks/OB-Code-Websearch`](https://huggingface.co/datasets/openbenchmarks/OB-Code-Websearch) holds the same file as `data/eval-v2.jsonl`, its default config; the version 1 sample is its `v1` config.

@@ -248,11 +248,7 @@ def _canned(question: dict, setup: str) -> dict:
 
 
 def price(setup: str) -> dict:
-    for path in (HERE.parent / "tools").glob("*.yaml"):
-        setups = yaml.safe_load(path.read_text()).get("setups") or {}
-        if setup in setups:
-            return setups[setup].get("pricing") or {}
-    return {}
+    return vendors.setup_entry(setup).get("pricing") or {}
 
 
 def load_environment() -> None:
