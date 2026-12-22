@@ -11,14 +11,19 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from http.cookiejar import DefaultCookiePolicy
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import requests
+import yaml
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+from .firecrawl_mcp import DEFAULT_TOOLS, PROTOCOL_VERSION, FirecrawlMcp, McpCall
 
 _NIMBLE_SEARCH_URL = "https://sdk.nimbleway.com/v2/search"
 _NIMBLE_EXTRACT_URL = "https://sdk.nimbleway.com/v2/extract"
@@ -1019,6 +1024,92 @@ class FirecrawlDomains(FirecrawlSearch):
     site_lift: SiteLift = True
 
 
+@dataclass
+class _McpClient(FirecrawlMcp):
+    """FirecrawlMcp over vendor_call: each JSON-RPC request leaves its meta on the backend, as every other vendor's
+    HTTP call does, so the agent's records and the offline probe see it. An HTTP failure raises like any vendor
+    call; the client only sees the server's replies, sent as SSE `data:` lines (vendor_request parses them)."""
+
+    backend: Any = None
+
+    def _post(self, body: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {self.api_key}",
+            "MCP-Protocol-Version": PROTOCOL_VERSION,
+            **({"Mcp-Session-Id": self.session_id} if self.session_id else {}),
+        }
+        payload, meta = vendor_call(self.backend, "POST", self.url, headers=headers, json_body=body,
+                                    timeout=self.timeout)
+        replied = {name.lower(): value for name, value in meta["response"]["headers"].items()}
+        self.session_id = replied.get("mcp-session-id", self.session_id)
+        return meta["http_status"], payload if isinstance(payload, list) else [payload]
+
+
+# Firecrawl's MCP server answers a refused key or an empty balance with HTTP 200 and a tool error whose text says so.
+_MCP_KEY_REFUSED = ("api key is invalid", "invalid api key", "revoked", "unauthorized")
+_MCP_OUT_OF_CREDIT = ("insufficient credits", "payment required")
+
+
+class FirecrawlMcpBackend:
+    """Firecrawl MCP (Scout + Alexandria): Firecrawl's hosted MCP server as the agent's tool set. The model gets the
+    server's own tools, names, descriptions and schemas (`tools` in tools/firecrawl.yaml: web search, page scrape,
+    Alexandria library search and read) and picks which to call; agent.run_agent charges each data call as one
+    search, each scrape as one fetch, and catalogue browsing as nothing, and prices each call from the credits its
+    reply reports at `usd_per_credit`. `search` and `fetch` are the same two tools for warm_up and the offline probe."""
+
+    name = "firecrawl_mcp"
+    last_meta: dict[str, Any] | None = None
+
+    def __init__(self) -> None:
+        config = yaml.safe_load((Path(__file__).resolve().parent.parent / "tools" / "firecrawl.yaml").read_text())
+        self.tools = tuple(config["setups"][self.name].get("tools") or DEFAULT_TOOLS)
+        self.usd_per_credit = float(config["usd_per_credit"])
+        self._client: _McpClient | None = None
+
+    @property
+    def client(self) -> _McpClient:
+        if self._client is None:
+            # from_env reads FIRECRAWL_API_KEY (the probe fakes it by FirecrawlSearch's literal) and FIRECRAWL_MCP_URL.
+            self._client = _McpClient.from_env(tools=self.tools, backend=self)
+        return self._client
+
+    def mcp_tools(self, allow_fetch: bool) -> list[dict[str, Any]]:
+        return self.client.tool_specs(allow_fetch=allow_fetch)
+
+    def mcp_instructions(self, allow_fetch: bool) -> str:
+        return self.client.system_instructions(allow_fetch=allow_fetch)
+
+    def tool_kind(self, name: str) -> str:
+        """What a call of this tool is charged as: a `fetch`, free `catalogue` browsing, or a `search`."""
+        return "fetch" if self.client.is_fetch(name) else "catalogue" if self.client.is_free(name) else "search"
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> McpCall:
+        reply = self.client.call(name, arguments)
+        text = (reply.error or "").lower() if reply.is_error else ""
+        refused = (401 if any(p in text for p in _MCP_KEY_REFUSED)
+                   else 402 if any(p in text for p in _MCP_OUT_OF_CREDIT) else None)
+        if refused:
+            # Our key or balance, not the tool's content error: `upstream_status` makes it auth_configuration or
+            # account_billing, which stop the attempt like the same HTTP status would.
+            self.last_meta = {**(self.last_meta or {}), "upstream_status": refused}
+            raise RuntimeError(f"{name}: {reply.error}")
+        return reply
+
+    def search(self, query: str, *, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[str, str]]:
+        reply = self.call_tool("firecrawl_search", {"query": query, "limit": max_results, "objective": query})
+        if reply.is_error:
+            raise RuntimeError(reply.error)
+        return parse_firecrawl_hits(json.loads(reply.text), max_results=max_results)
+
+    def fetch(self, url: str, *, objective: str = "") -> dict[str, str]:
+        reply = self.call_tool("firecrawl_scrape", {"url": url, "objective": objective or url})
+        if reply.is_error:
+            raise RuntimeError(reply.error)
+        return parse_firecrawl_scrape(json.loads(reply.text), url=url)
+
+
 class TinyfishSearch(IntentTool):
     """TinyFish Search + Fetch.
 
@@ -1973,7 +2064,11 @@ def vendor_request(
     http_ms = int((time.perf_counter() - started) * 1000 - opened_ms)
     decode_error = False
     try:
-        payload: Any = response.json() if response.content else {}
+        if response.headers.get("content-type", "").startswith("text/event-stream"):
+            # MCP streamable HTTP (Firecrawl's MCP server): each JSON-RPC message is one `data:` line.
+            payload: Any = [json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data:")]
+        else:
+            payload = response.json() if response.content else {}
     except ValueError:
         decode_error = True
         payload = {"raw": response.text or ""}
@@ -2018,6 +2113,8 @@ def classify_failure(meta: dict[str, Any], error: str | None) -> str | None:
         return "served_mode_mismatch"
     if meta.get("upstream_status") in (401, 403):
         return "auth_configuration"
+    if meta.get("upstream_status") == 402:
+        return "account_billing"
     if 300 <= status < 400:
         return "redirect_not_followed"
     # 402 Payment Required: our account ran out (TinyFish: wallet at zero after the free daily allowance).
@@ -2094,6 +2191,7 @@ BACKENDS: dict[str, Callable[[], SearchBackend]] = {
     "parallel_advanced_tool": ParallelAdvancedTool,
     "firecrawl": FirecrawlSearch,
     "firecrawl_domains": FirecrawlDomains,
+    "firecrawl_mcp": FirecrawlMcpBackend,
     "exa_auto": ExaSearch,
     "exa_auto_domains": ExaAutoDomains,
     "exa_fast": ExaFast,

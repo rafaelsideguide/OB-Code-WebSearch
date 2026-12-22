@@ -8,8 +8,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .firecrawl_mcp import urls_in
 from .search import (
+    DEFAULT_MAX_FETCH_CHARS,
     QUERY_PARAMETER,
+    SEARCH_PREVIEW_BUDGET_CHARS,
     UNSCORED_FAILURES,
     VENDOR_FAULTS,
     SearchBackend,
@@ -74,6 +77,8 @@ class SearchCall:
     notices: list[dict[str, Any]]
     # The vendor showed results but did not charge for them.
     unbilled: bool = False
+    # What the vendor's reply said the call cost (the MCP lane's credits); None is priced at the setup's list price.
+    cost_usd: float | None = None
 
 
 @dataclass
@@ -84,6 +89,7 @@ class FetchCall:
     http_status: int | None
     failure_class: str | None
     request_attempted: bool
+    cost_usd: float | None = None
 
 
 @dataclass
@@ -136,10 +142,21 @@ def run_agent(
     ]
     run.transcript = conversation
     tools = []
-    if allow_search:
-        tools.append(_search_tool(backend))
-    if allow_fetch:
-        tools.append(WEB_FETCH_TOOL)
+    # An MCP lane (a backend with `mcp_tools`) gives the model the vendor's own tools under their own names in place of
+    # web_search and web_fetch; `tool_kind` says what each call is charged as (search, fetch or catalogue).
+    mcp_tools = getattr(backend, "mcp_tools", None)
+    if mcp_tools:
+        tools += mcp_tools(allow_fetch)
+        # The server's own instructions follow the lane's system prompt, as an MCP client adds them, then the lane's
+        # budget rule for the server's tools.
+        note = f"{backend.mcp_instructions(allow_fetch)}\n\n{_mcp_budget_note(backend, tools)}".strip()
+        conversation.insert(1, {"role": "system", "content": note})
+    else:
+        if allow_search:
+            tools.append(_search_tool(backend))
+        if allow_fetch:
+            tools.append(WEB_FETCH_TOOL)
+    mcp_names = {tool["name"] for tool in tools} if mcp_tools else set()
     # Every lane: each search call takes a turn, including separate calls in one model response, so empty or failed
     # searches, which do not use one of the max_searches, are still capped by max_turns. When the turns run out with the
     # model still calling tools, it gets one more turn with tools off to give its answer.
@@ -199,7 +216,8 @@ def run_agent(
         search_calls_this_response = 0
         for call in calls:
             name = _call_name(call)
-            if name == "web_search":
+            kind = backend.tool_kind(name) if name in mcp_names else None
+            if name == "web_search" or kind == "search":
                 if not allow_search:
                     conversation.append(_tool_output(call, {"error": "web_search is not available"}))
                     continue
@@ -210,6 +228,10 @@ def run_agent(
                     turn += 1
                     extra_search_turns += 1
                 search_calls_this_response += 1
+                if kind:
+                    _run_mcp(call, run=run, conversation=conversation, backend=backend, kind=kind,
+                             max_searches=max_searches, max_fetches=max_fetches)
+                    continue
                 _run_search(
                     call,
                     run=run,
@@ -220,6 +242,9 @@ def run_agent(
                     search_fn=search_fn,
                     client_model=model,
                 )
+            elif kind in ("fetch", "catalogue"):
+                _run_mcp(call, run=run, conversation=conversation, backend=backend, kind=kind,
+                         max_searches=max_searches, max_fetches=max_fetches)
             elif name == "web_fetch":
                 if not allow_fetch:
                     conversation.append(_tool_output(call, {"error": "web_fetch is not available; search again"}))
@@ -411,6 +436,145 @@ def _run_fetch(
         if hop.failure_class in UNSCORED_FAILURES - VENDOR_FAULTS:
             run.error = error
     conversation.append(_tool_output(call, fetch_result))
+
+
+_MCP_RULES = {
+    "catalogue": "Catalogue lookups ({}) are free, do not consume the search budget, and can run in the same turn "
+                 "alongside paid calls",
+    "search": "data calls ({}) each count as one search",
+    "fetch": "a page ({}) counts as one fetch",
+}
+_MCP_CREDIT_KEYS = ("creditsCost", "creditsUsed", "credits_used", "credits")
+# What a reply that reports no credits is priced at: a search is 2 credits, a scrape 1, anything else 0.
+_MCP_FALLBACK_CREDITS = {"firecrawl_search": 2.0, "firecrawl_scrape": 1.0}
+
+
+def _mcp_budget_note(backend: Any, tools: list[dict[str, Any]]) -> str:
+    """The lane's budget rule over the server's tools, by what each is charged as."""
+    names = {kind: [t["name"] for t in tools if backend.tool_kind(t["name"]) == kind] for kind in _MCP_RULES}
+    return "; ".join(rule.format(", ".join(names[kind])) for kind, rule in _MCP_RULES.items() if names[kind]) + "."
+
+
+def _extract_credits_from_obj(parsed: Any) -> float | None:
+    if not isinstance(parsed, dict):
+        return None
+    for container in (parsed, parsed.get("data") if isinstance(parsed.get("data"), dict) else None):
+        if not isinstance(container, dict):
+            continue
+        for key in _MCP_CREDIT_KEYS:
+            val = container.get(key)
+            if not isinstance(val, bool) and isinstance(val, (int, float)) and val >= 0:
+                return float(val)
+    data = parsed.get("data")
+    if isinstance(data, dict) and isinstance(data.get("alexandria"), list):
+        total = 0.0
+        found = False
+        for item in data["alexandria"]:
+            if not isinstance(item, dict):
+                continue
+            for key in _MCP_CREDIT_KEYS:
+                val = item.get(key)
+                if not isinstance(val, bool) and isinstance(val, (int, float)) and val >= 0:
+                    total += float(val)
+                    found = True
+                    break
+        if found:
+            return total
+    providers = parsed.get("providers")
+    if isinstance(providers, list):
+        total = 0.0
+        found = False
+        for item in providers:
+            if not isinstance(item, dict):
+                continue
+            val = item.get("credits")
+            if not isinstance(val, bool) and isinstance(val, (int, float)) and val >= 0:
+                total += float(val)
+                found = True
+        if found:
+            return total
+    return None
+
+
+def _mcp_credits(text: str, tool_name: str, raw: Any = None) -> float:
+    """Read exact Firecrawl credits reported in an MCP tool reply, falling back to list defaults."""
+    candidates: list[Any] = []
+    try:
+        candidates.append(json.loads(text))
+    except (TypeError, json.JSONDecodeError):
+        pass
+    if isinstance(raw, dict) and isinstance(raw.get("structuredContent"), dict):
+        candidates.append(raw["structuredContent"])
+    for parsed in candidates:
+        found = _extract_credits_from_obj(parsed)
+        if found is not None:
+            return found
+    return _MCP_FALLBACK_CREDITS.get(tool_name, 0.0)
+
+
+def _run_mcp(
+    call: Any,
+    *,
+    run: AgentRun,
+    conversation: list[dict[str, Any]],
+    backend: Any,
+    kind: str,
+    max_searches: int,
+    max_fetches: int,
+) -> None:
+    """One call of an MCP lane's tool, charged by its kind under the lane's own rules: a data call (`search`) is one of
+    the max_searches, a page (`fetch`) one of the max_fetches, and catalogue browsing (`catalogue`, free) nothing,
+    capped at max_searches calls so a loop cannot run away. Each call is priced from the credits its reply reports at
+    the lane's credit rate. The reply goes to the model cut to the search preview budget, or the fetched page cap for
+    a scrape. A tool-level error (isError, HTTP 200) is the vendor's content error, shown to the model; an HTTP
+    failure, or a key or balance the server refuses, follows the search and fetch failure rules."""
+    name, args = _call_name(call), _call_args(call)
+    left = max_searches - sum(done.n_queries for done in run.searches if done.n_hits > 0)
+    # A catalogue call carries no query (n_queries 0), which is also how its cap counts them.
+    exhausted = {"search": left <= 0, "fetch": len(run.fetches) >= max_fetches,
+                 "catalogue": sum(1 for done in run.searches if done.n_queries == 0) >= max_searches}
+    if exhausted[kind]:
+        conversation.append(_tool_output(call, {"tool": name, "error": f"{kind} budget exhausted; answer now"}))
+        return
+    url = str(args.get("url") or "").strip()
+    if kind == "fetch" and not url.startswith(("http://", "https://")):
+        conversation.append(_tool_output(call, {"tool": name, "error": "url must be http(s)"}))
+        return
+    started = time.perf_counter()
+    before = getattr(backend, "last_meta", None)
+    try:
+        reply = backend.call_tool(name, args)
+        meta = _vendor_meta(backend)
+        text, error = ("", reply.error) if reply.is_error else (reply.text, None)
+    except Exception as exc:  # noqa: BLE001
+        text, error = "", f"{type(exc).__name__}: {exc}"
+        meta = _failed_call_meta(backend, before)
+        reply = None
+    failure_class = classify_failure(meta, error)
+    credits = _mcp_credits(text, name, raw=reply.raw) if text and kind != "catalogue" else 0.0
+    common = {"latency_ms": _latency_ms(meta, started), "http_status": meta.get("http_status"),
+              "failure_class": failure_class, "request_attempted": bool(meta.get("request")),
+              "cost_usd": round(credits * backend.usd_per_credit, 6)}
+    if kind == "fetch":
+        run.fetches.append(FetchCall(url=url, error=error, **common))
+        if failure_class in UNSCORED_FAILURES - VENDOR_FAULTS:
+            run.error = error
+        result: dict[str, Any] = {"tool": name, "result": text[:DEFAULT_MAX_FETCH_CHARS]}
+    else:
+        urls, data = urls_in(text), kind == "search"
+        hop = SearchCall(query=json.dumps(args, ensure_ascii=False), error=error, hit_urls=urls, n_queries=int(data),
+                         n_hits=(len(urls) or 1) if text and data else 0, notices=[],
+                         unbilled=bool(text) and data and credits == 0, **common)
+        run.searches.append(hop)
+        if failure_class in UNSCORED_FAILURES:
+            run.error = error
+        result = {"tool": name, "result": text[:SEARCH_PREVIEW_BUDGET_CHARS]}
+    if error:
+        vendor_text = str(meta.get("error_body") or "")[:500]
+        shown = error if reply else f"{name} failed ({failure_class}, HTTP {common['http_status']})" + (
+            f": {vendor_text}" if vendor_text else "")
+        result = {"tool": name, "error": shown}
+    conversation.append(_tool_output(call, result))
 
 
 def _function_calls(response: Any) -> list[Any]:
